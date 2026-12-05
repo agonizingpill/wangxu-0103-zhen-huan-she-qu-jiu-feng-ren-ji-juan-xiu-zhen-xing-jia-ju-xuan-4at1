@@ -8,7 +8,7 @@ import math
 from runtime.dispatch import canonical
 from runtime.errors import BusinessError
 
-from domain import compatibility, donor_bench, part_store, repair_types as data
+from domain import compatibility, donor_bench, part_store, repair_types as data, senses
 
 
 @dataclass(frozen=True)
@@ -18,16 +18,22 @@ class Recall:
     phrase: str
     textile: str
     limit: int
+    meanings: dict
 
     @classmethod
     def parse(cls, body):
-        data.shape(body, {"recommendation", "machine", "query"}, {"textile", "limit"})
+        data.shape(body, {"recommendation", "machine", "query"}, {"textile", "limit", "meanings"})
         wording = data.wording(body["query"], "query", minimum=1, maximum=160)
         if not data.search_terms(wording):
             raise BusinessError("Provide an actual repair term for search", 422)
+        chosen = body.get("meanings", {})
+        if not isinstance(chosen, dict) or not all(
+            isinstance(key, str) and isinstance(value, str) for key, value in chosen.items()
+        ):
+            raise BusinessError("Meanings must map a repair term to one supervisor-signed sense", 422)
         return cls(data.token(body["recommendation"], "recommendation"), data.token(body["machine"], "machine"),
                    wording, data.choose(body.get("textile", "mixed"), "textile", set(data.Fabric)),
-                   data.count(body.get("limit", 10), "limit", 1, 35))
+                   data.count(body.get("limit", 10), "limit", 1, 35), chosen)
 
 
 def report_history(conn, body, _role):
@@ -87,7 +93,7 @@ def experience(conn, candidates, target, textile):
     return as_rank(scores)
 
 
-def list_ranked(conn, current, specs, inventory, request):
+def guarded(conn, current, specs, inventory):
     target = data.MachineFit.from_row(specs)
     eligible = []
     rejected = []
@@ -98,23 +104,30 @@ def list_ranked(conn, current, specs, inventory, request):
             rejected.append({"kit": row["code"], "physical_mismatch": fixed, "unavailable_units": need})
         else:
             eligible.append(row)
+    return eligible, rejected
+
+
+def rank(conn, candidates, specs, request, meanings):
+    target = data.MachineFit.from_row(specs)
+    admissible = [row for row in candidates if meanings.admits(row["code"])]
+    excluded = [] if meanings.pending else [row["code"] for row in candidates if not meanings.admits(row["code"])]
     signals = {
-        "wording": lexical(eligible, data.search_terms(request.phrase)),
-        "clearance": geometric(eligible, target),
-        "known_fit": experience(conn, eligible, target, request.textile),
+        "wording": lexical(admissible, data.search_terms(request.phrase)),
+        "clearance": geometric(admissible, target),
+        "known_fit": experience(conn, admissible, target, request.textile),
     }
     points = defaultdict(float)
     for ranking in signals.values():
         for code, position in ranking.items():
             points[code] += 1/(12 + position)
     options = []
-    for r in sorted(eligible, key=lambda kit: (-points[kit["code"]], kit["code"]))[:request.limit]:
+    for r in sorted(admissible, key=lambda kit: (-points[kit["code"]], kit["code"]))[:request.limit]:
         options.append({
             "kit": r["code"], "heading": r["heading"], "required_units": part_store.required(r),
             "rrf": round(points[r["code"]], 9),
             "routes": {name: placements[r["code"]] for name, placements in signals.items() if r["code"] in placements},
         })
-    return options, rejected
+    return options, excluded
 
 
 def get(conn, ref):
@@ -137,16 +150,24 @@ def record(conn, body, _role):
         raise BusinessError("Only a ready measured donor machine can request a kit")
     stamp = donor_bench.observed(conn, request.machine)
     current = compatibility.guide(conn)
-    options, rejected = list_ranked(conn, current, stamp, part_store.free_counts(conn, unit["station"]), request)
+    candidates, rejected = guarded(conn, current, stamp, part_store.free_counts(conn, unit["station"]))
+    meanings = senses.resolve(conn, unit["station"], request.phrase, request.meanings,
+                              {row["code"] for row in candidates})
+    options, excluded = rank(conn, candidates, stamp, request, meanings)
     packet = {"recommendation": request.reference, "machine": unit["code"], "measurement": stamp["revision"],
               "guide": current["code"], "guide_fingerprint": current["fingerprint"], "query": request.phrase,
+              "meanings": meanings.signed_terms,
+              "sense_filter": {"admit": sorted(meanings.allowed) if meanings.allowed is not None else None,
+                               "excluded": excluded},
+              "meaning_decisions": meanings.collision, "pending_meaning": meanings.pending,
               "eligible": options, "rejected": rejected}
-    conn.execute("INSERT INTO recommendation_notes VALUES (?,?,?,?,?,?,?,?)",
+    conn.execute("INSERT INTO recommendation_notes VALUES (?,?,?,?,?,?,?,?,?)",
                  (request.reference, unit["code"], stamp["revision"], current["code"], current["fingerprint"],
-                  request.phrase, checksum, canonical(packet)))
+                  request.phrase, checksum, canonical(packet), int(meanings.pending)))
     for position, found in enumerate(options, 1):
         conn.execute("INSERT INTO recommended_kits VALUES (?,?,?,?)",
                      (request.reference, position, found["kit"], canonical(found["routes"])))
+    senses.record_refs(conn, request.reference, meanings)
     return packet
 
 
@@ -157,6 +178,13 @@ def current_request(conn, row):
         raise BusinessError("The candidate belongs to an older fitting guide; request a current shortlist", code="stale_guide")
     if revision["revision"] != row["machine_revision"]:
         raise BusinessError("The machine was remeasured after this recommendation", code="stale_measurement")
+    dropped = senses.stale_references(conn, row)
+    if dropped is not None:
+        raise BusinessError(
+            f"The recommendation cites '{dropped['term']}' meaning {dropped['sense']} under signature "
+            f"{dropped['signature']}, which no longer stands; search again",
+            code="stale_sense",
+        )
     return revision
 
 
@@ -169,4 +197,5 @@ def inspect(conn, body, _role):
         now_current = {"current": False, "reason": rejected.code}
     else:
         now_current = {"current": True}
-    return {"record": json.loads(row["outcome"]), "usage": now_current}
+    return {"record": json.loads(row["outcome"]), "usage": now_current,
+            "meanings": senses.snapshot(conn, row)}

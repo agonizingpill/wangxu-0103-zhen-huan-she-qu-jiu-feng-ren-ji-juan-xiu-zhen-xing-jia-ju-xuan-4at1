@@ -1,5 +1,5 @@
 """Access-controlled donor machine, fitting guide and parts transfer commands."""
-from domain import compatibility, donor_bench, kit_ranking, part_store, repair_transfer
+from domain import compatibility, donor_bench, kit_ranking, part_store, repair_transfer, senses
 
 ALL = {"admin", "operator", "viewer"}
 STAFF = {"admin", "operator"}
@@ -19,6 +19,10 @@ OPERATIONS = {
     "inspect-guide": (compatibility.inspect_guide, STAFF),
     "publish-guide": (compatibility.publish, ADMIN),
     "fit-evidence": (kit_ranking.report_history, STAFF),
+    "submit-sense": (senses.submit, STAFF),
+    "sign-sense": (senses.sign, ADMIN),
+    "withdraw-sense": (senses.withdraw, ADMIN),
+    "sense-note": (senses.report, ALL),
     "receive-lot": (part_store.receive, ADMIN),
     "inspect-bin": (part_store.mark, ADMIN),
     "stock-report": (part_store.bin_report, ALL),
@@ -33,4 +37,4 @@ OPERATIONS = {
 }
 
 NO_REPLAY = {"machine-history", "bench-work", "inspect-guide", "stock-report", "bin-trace",
-             "recommendation-note", "reservation-note"}
+             "recommendation-note", "reservation-note", "sense-note"}

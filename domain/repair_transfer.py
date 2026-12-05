@@ -13,6 +13,8 @@ def bench(conn, body, role):
     kit_ranking.current_request(conn, profile)
     if donor_bench.machine(conn, profile["machine"])["status"] != "ready":
         raise BusinessError("Confirm the actual presser and needle before acquiring stock")
+    if profile["pending_sense"]:
+        raise BusinessError("A shortlist with unresolved meanings cannot be proved for trial fitting", code="sense_required")
     permitted = conn.execute("SELECT 1 FROM recommended_kits WHERE recommendation=? AND kit=?",
                              (shortlist, chosen)).fetchone()
     if permitted is None:
@@ -44,6 +46,8 @@ def open_reservation(conn, body, role):
     unit = donor_bench.machine(conn, profile["machine"])
     if unit["status"] != "ready":
         raise BusinessError("This donor machine already has a reserved or issued repair kit")
+    if profile["pending_sense"]:
+        raise BusinessError("A pending-meaning shortlist cannot be reserved from the bench", code="sense_required")
     set_row = compatibility.kit(conn, checked["kit"])
     required = part_store.required(set_row)
     if part_store.deficits(part_store.free_counts(conn, unit["station"]), required):
